@@ -14,7 +14,7 @@ from serve.frontend import anthropic_to_messages, media_of
 from serve.api.openai import checked_n, finish_reason
 from serve.api.structured import anthropic_format, check_format
 from serve.prompt import CTX_SLACK, PromptText, primed
-from serve.protocol import InputStream, StreamingInput
+from serve.protocol import InputStream, StreamingInput, validate_multi_modal_data
 from serve.util.text import stop_strings
 from serve.handler_body import _checked_max_tokens
 
@@ -65,10 +65,7 @@ def _chunks_of(lines):
         if mm is not None:
             if has_text:
                 raise ValueError("multi_modal_data: an image rides a token-id chunk; text and images meet on the chat route")
-            if not isinstance(mm, dict) or set(mm) != {"image"} or not isinstance(mm["image"], str):
-                raise ValueError('multi_modal_data: {"image": "data:..."} - one image, a data URI')
-            if not mm["image"].startswith("data:"):
-                raise ValueError("multi_modal_data: this route reads data: URIs only")
+            validate_multi_modal_data(mm)
         sampling = obj.get("sampling")
         if sampling is not None and not isinstance(sampling, dict):
             raise ValueError("sampling: a JSON object")
@@ -305,6 +302,7 @@ class RawRoutes:
 
         inp = InputStream()
         self._start_body_feed(inp, _chunks_of(lines))
+        gen = None
         try:
             gen = self.svc.run_stream(inp, max_new, sampling, cancel, session=self._session_id(req),
                                       live=self.live, pin_session=self._pin_session(),
@@ -315,9 +313,14 @@ class RawRoutes:
                 self._json(200, self._session_answer(gen))
         finally:
             try:
-                inp.cancel()                              # the pump stops at its next push: the session is over
+                close = getattr(gen, "close", None)       # also release session-owned media on disconnect
+                if close is not None:
+                    close()
             finally:
-                self._stop_body_feed()
+                try:
+                    inp.cancel()                          # the pump stops at its next push: the session is over
+                finally:
+                    self._stop_body_feed()
 
     def _stream_session(self, gen, cancel):
         """The session as SSE: {"chunk": i, "text": ...} per piece, {"chunk": i, "done": ...} at each chunk's
